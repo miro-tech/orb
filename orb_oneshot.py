@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
 """
 OrbVPN full pipeline (GitHub / oneshot):
-  1) register / login
-  2) farm ad credits (minutes)
-  3) fetch servers → VLESS URIs (direct / ws / grpc / reality)
+
+register / login
+farm ad credits (minutes)
+fetch servers -> VLESS URIs (direct / ws / grpc / reality)
 
 Creates a new output folder and saves:
-  account.json
-  balance.json
-  servers.json
-  uris_ws.txt
-  uris_grpc.txt
-  uris_direct.txt
-  uris_reality.txt
-  uris_all.txt
+account.json
+balance.json
+servers.json
+uris_ws.txt
+uris_grpc.txt
+uris_direct.txt
+uris_reality.txt
+uris_all.txt
 
 Reality SID is fixed to 0123456789abcdef.
 
 Install:
-  pip install requests
+pip install requests
 
 Run:
-  python3 orb_oneshot.py
-  python3 orb_oneshot.py -o orb_output
-  python3 orb_oneshot.py -o orb_output --ads 40
-  python3 orb_oneshot.py --email user@example.com --password 'YourPassword'
-  python3 orb_oneshot.py -a ./orb_output/account.json --ads 30
-  python3 orb_oneshot.py --limit 5 --ads 0
+python3 orb_oneshot.py
+python3 orb_oneshot.py -o orb_output
+python3 orb_oneshot.py -o orb_output --ads 40 --delay 4
+python3 orb_oneshot.py --email user@example.com --password 'YourPassword'
+python3 orb_oneshot.py -a ./orb_output/account.json --ads 30
+python3 orb_oneshot.py --limit 5 --ads 0
 """
 
 from __future__ import annotations
@@ -83,7 +84,7 @@ def request_json(
     )
     if not response.ok:
         raise RuntimeError(
-            f"{method} {url} → HTTP {response.status_code}: "
+            f"{method} {url} -> HTTP {response.status_code}: "
             f"{response.text[:500]}"
         )
     try:
@@ -145,7 +146,6 @@ def token_of(payload: dict) -> str:
         value = tokens.get(key)
         if isinstance(value, str) and value.strip():
             return value
-
     raise RuntimeError("No access token in authentication response")
 
 
@@ -160,9 +160,10 @@ def ensure_token(account: dict, path: Path) -> str:
             )
             if r.status_code == 200:
                 return token
-            print(f"[!] token check {r.status_code}, re-login…")
+            print(f"[!] token check {r.status_code}, re-login...")
         except requests.RequestException:
-            print("[!] token check failed, re-login…")
+            print("[!] token check failed, re-login...")
+
     payload = login(account["email"], account["password"])
     access = token_of(payload)
     account["access_token"] = access
@@ -174,7 +175,7 @@ def ensure_token(account: dict, path: Path) -> str:
     return access
 
 
-def farm_ads(token: str, count: int) -> int:
+def farm_ads(token: str, count: int, delay: float = 3.0) -> int:
     ok = 0
     for i in range(count):
         sess = None
@@ -196,9 +197,13 @@ def farm_ads(token: str, count: int) -> int:
                         break
             except requests.RequestException:
                 continue
+
         if not sess or not sess.get("id"):
-            print(f"  [{i + 1}/{count}] session fail")
+            print(f" [{i + 1}/{count}] session fail")
+            if i + 1 < count and delay > 0:
+                time.sleep(delay)
             continue
+
         try:
             r2 = requests.post(
                 f"{API}/ad/verify",
@@ -207,18 +212,25 @@ def farm_ads(token: str, count: int) -> int:
                 timeout=20,
             )
         except requests.RequestException as e:
-            print(f"  [{i + 1}/{count}] verify err: {e}")
+            print(f" [{i + 1}/{count}] verify err: {e}")
+            if i + 1 < count and delay > 0:
+                time.sleep(delay)
             continue
+
         if r2.status_code != 200:
-            print(f"  [{i + 1}/{count}] verify {r2.status_code} {r2.text[:80]}")
+            print(f" [{i + 1}/{count}] verify {r2.status_code} {r2.text[:250]}")
+            if i + 1 < count and delay > 0:
+                time.sleep(delay)
             continue
+
         ok += 1
         reward = (r2.json().get("data") or {}).get("reward") or {}
         print(
-            f"  [{ok}/{count}] balance={reward.get('new_credit_balance')} "
+            f" [{i + 1}/{count}] ok={ok} balance={reward.get('new_credit_balance')} "
             f"+{reward.get('credits_earned', 1)}"
         )
-        time.sleep(0.12)
+        if i + 1 < count and delay > 0:
+            time.sleep(delay)
     return ok
 
 
@@ -238,13 +250,13 @@ def vless_connect(host: str, token: str, body: dict | None = None) -> dict | Non
             verify=False,
         )
     except (requests.RequestException, RuntimeError) as exc:
-        print(f"  connect {host}: {str(exc)[:180]}")
+        print(f" connect {host}: {str(exc)[:180]}")
         return None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="OrbVPN: register → farm ads → VLESS URIs"
+        description="OrbVPN: register -> farm ads -> VLESS URIs"
     )
     parser.add_argument(
         "-o",
@@ -277,6 +289,12 @@ def main() -> int:
         help="number of ad verifies to farm (0 = skip farming)",
     )
     parser.add_argument(
+        "--delay",
+        type=float,
+        default=3.0,
+        help="delay in seconds between ad farm attempts (default: 3.0)",
+    )
+    parser.add_argument(
         "--skip-uris",
         action="store_true",
         help="only farm ads, do not fetch URIs",
@@ -287,6 +305,8 @@ def main() -> int:
         parser.error("--limit must be 0 or greater")
     if args.ads < 0:
         parser.error("--ads must be 0 or greater")
+    if args.delay < 0:
+        parser.error("--delay must be 0 or greater")
 
     if args.output:
         out = Path(args.output)
@@ -337,8 +357,8 @@ def main() -> int:
 
     # --- farm ads ---
     if args.ads > 0:
-        print(f"[*] farming {args.ads} ads…")
-        n = farm_ads(token, args.ads)
+        print(f"[*] farming {args.ads} ads (delay={args.delay}s)...")
+        n = farm_ads(token, args.ads, delay=args.delay)
         print(f"[+] verified {n}/{args.ads}")
         try:
             balance = get_balance(token)
@@ -368,7 +388,7 @@ def main() -> int:
 
     if args.skip_uris:
         print("[*] skip URI fetch")
-        print(f"[+] done → {out.resolve()}")
+        print(f"[+] done -> {out.resolve()}")
         return 0
 
     # --- servers + URIs ---
@@ -385,6 +405,7 @@ def main() -> int:
         return 1
 
     selected = servers[: args.limit] if args.limit else servers
+
     ws_uris: list[str] = []
     grpc_uris: list[str] = []
     direct_uris: list[str] = []
@@ -398,11 +419,9 @@ def main() -> int:
         city = server.get("city") or "?"
         country = server.get("country") or "?"
         name = f"Orb-{city}-{country}-{server_id}".replace(" ", "")
-
         print(f"[{index}/{len(selected)}] {city}, {country}")
-
         if not host:
-            print("  [!] server has no host_name/public_ip; skipped")
+            print(" [!] server has no host_name/public_ip; skipped")
             continue
 
         if server_id is not None:
@@ -419,12 +438,11 @@ def main() -> int:
                     timeout=20,
                 )
             except Exception as exc:
-                print(f"  [!] connection register: {str(exc)[:160]}")
+                print(f" [!] connection register: {str(exc)[:160]}")
 
         cfg_tcp = vless_connect(host, token, {"serverId": server_id, "transport": "tcp"})
         cfg_ws = vless_connect(host, token, {"transport": "ws"})
         cfg_grpc = vless_connect(host, token, {"transport": "grpc"})
-
         if ip and not cfg_ws:
             cfg_ws = vless_connect(ip, token, {"transport": "ws"})
         if ip and not cfg_grpc:
@@ -439,9 +457,8 @@ def main() -> int:
             ),
             None,
         )
-
         if not vless_uuid:
-            print("  [!] no vlessUuid; skipped")
+            print(" [!] no vlessUuid; skipped")
             continue
 
         # Direct TCP
@@ -460,7 +477,6 @@ def main() -> int:
         ws_port = ws_cfg.get("serverPort") or 443
         ws_host = ws_cfg.get("serverEndpoint") or host
         ws_dest = ip or ws_host
-
         uri = (
             f"vless://{vless_uuid}@{ws_dest}:{ws_port}"
             f"?encryption=none&security=tls&type=ws"
@@ -478,7 +494,6 @@ def main() -> int:
         grpc_port = grpc_cfg.get("serverPort") or 443
         grpc_host = grpc_cfg.get("serverEndpoint") or host
         grpc_dest = ip or grpc_host
-
         uri = (
             f"vless://{vless_uuid}@{grpc_dest}:{grpc_port}"
             f"?encryption=none&security=tls&type=grpc"
@@ -504,13 +519,11 @@ def main() -> int:
         ]
         flow = reality_cfg.get("flow") or "xtls-rprx-vision"
         reality_dest = ip or host
-
         if public_key:
             for profile in profiles:
                 tag = profile.get("name") or "apple"
                 port = profile.get("port") or 2083
                 sni = profile.get("sni") or "www.apple.com"
-
                 uri = (
                     f"vless://{vless_uuid}@{reality_dest}:{port}"
                     f"?encryption=none"
@@ -526,10 +539,10 @@ def main() -> int:
                 reality_uris.append(uri)
                 all_uris.append(uri)
         else:
-            print("  [!] Reality public key missing; Reality URI not generated")
+            print(" [!] Reality public key missing; Reality URI not generated")
 
         print(
-            f"  uuid={vless_uuid[:8]}… "
+            f" uuid={vless_uuid[:8]}... "
             f"ws={ws_path} grpc={grpc_service}:{grpc_port} "
             f"reality={len(profiles) if public_key else 0}"
         )
@@ -541,7 +554,6 @@ def main() -> int:
         "uris_reality.txt": reality_uris,
         "uris_all.txt": all_uris,
     }
-
     for filename, uris in outputs.items():
         content = "\n".join(uris)
         if content:
@@ -553,17 +565,16 @@ def main() -> int:
     print(f"[+] OUTPUT: {out.resolve()}")
     print(f"[+] email: {email}")
     print(
-        f"[+] ws={len(ws_uris)}  grpc={len(grpc_uris)}  "
-        f"direct={len(direct_uris)}  reality={len(reality_uris)}"
+        f"[+] ws={len(ws_uris)} grpc={len(grpc_uris)} "
+        f"direct={len(direct_uris)} reality={len(reality_uris)}"
     )
     print("[+] files: account.json balance.json servers.json " + " ".join(outputs.keys()))
     if grpc_uris:
-        print(f"[+] grpc sample:\n    {grpc_uris[0][:180]}...")
+        print(f"[+] grpc sample:\n {grpc_uris[0][:180]}...")
     else:
         print("[!] grpc list EMPTY")
     print(f"[+] Reality SID: {REALITY_SID}")
     print("=" * 54)
-
     return 0 if all_uris else 1
 
 
