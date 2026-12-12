@@ -24,15 +24,16 @@ pip install requests
 Run:
 python3 orb_oneshot.py
 python3 orb_oneshot.py -o orb_output
-python3 orb_oneshot.py -o orb_output --ads 40 --delay 4
+python3 orb_oneshot.py -o orb_output --ads 10 --delay 25
 python3 orb_oneshot.py --email user@example.com --password 'YourPassword'
-python3 orb_oneshot.py -a ./orb_output/account.json --ads 30
+python3 orb_oneshot.py -a ./orb_output/account.json --ads 10 --delay 25
 python3 orb_oneshot.py --limit 5 --ads 0
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import secrets
 import sys
@@ -45,6 +46,8 @@ import requests
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+print = functools.partial(print, flush=True)
 
 API = "https://api.orbai.world/api/v1"
 UA = "Dart/3.5 (dart:io)"
@@ -175,8 +178,9 @@ def ensure_token(account: dict, path: Path) -> str:
     return access
 
 
-def farm_ads(token: str, count: int, delay: float = 3.0) -> int:
+def farm_ads(token: str, count: int, delay: float = 25.0) -> int:
     ok = 0
+    last_ok: float | None = None
     for i in range(count):
         sess = None
         for provider in PROVIDERS:
@@ -223,10 +227,14 @@ def farm_ads(token: str, count: int, delay: float = 3.0) -> int:
                 time.sleep(delay)
             continue
 
+        now = time.monotonic()
+        dt_str = f" dt={now - last_ok:.2f}s" if last_ok is not None else ""
+        last_ok = now
         ok += 1
         reward = (r2.json().get("data") or {}).get("reward") or {}
         print(
-            f" [{i + 1}/{count}] ok={ok} balance={reward.get('new_credit_balance')} "
+            f" [{i + 1}/{count}] ok={ok}{dt_str} "
+            f"balance={reward.get('new_credit_balance')} "
             f"+{reward.get('credits_earned', 1)}"
         )
         if i + 1 < count and delay > 0:
@@ -285,14 +293,14 @@ def main() -> int:
     parser.add_argument(
         "--ads",
         type=int,
-        default=25,
-        help="number of ad verifies to farm (0 = skip farming)",
+        default=10,
+        help="number of ad verifies to farm (0 = skip farming, default: 10)",
     )
     parser.add_argument(
         "--delay",
         type=float,
-        default=3.0,
-        help="delay in seconds between ad farm attempts (default: 3.0)",
+        default=25.0,
+        help="delay in seconds between ad farm attempts (default: 25.0)",
     )
     parser.add_argument(
         "--skip-uris",
