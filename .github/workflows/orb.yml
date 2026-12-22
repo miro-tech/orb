@@ -32,10 +32,11 @@ jobs:
           pip install requests urllib3
 
       - name: Run OrbVPN extractor
-        env:
-          ORB_PASSWORD: ${{ secrets.ORB_PASSWORD }}
         run: |
-          python orb_oneshot.py --o orb_output --password "$ORB_PASSWORD"
+          python orb_oneshot.py --o orb_output \
+            --email "hongtamm.it12.4.5@gmail.com" \
+            --password "123Qwerty!" \
+            --ads 10 --delay 25
 
       - name: Update GitHub Gist
         env:
