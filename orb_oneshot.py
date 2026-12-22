@@ -1,33 +1,15 @@
 #!/usr/bin/env python3
 """
-OrbVPN full pipeline (GitHub / oneshot):
+OrbVPN full pipeline:
+login (with automatic device-slot kick) -> farm ads -> fetch servers -> VLESS URIs -> logout
 
-register / login
-farm ad credits (minutes)
-fetch servers -> VLESS URIs (direct / ws / grpc / reality)
-
-Creates a new output folder and saves:
-account.json
-balance.json
-servers.json
-uris_ws.txt
-uris_grpc.txt
-uris_direct.txt
-uris_reality.txt
-uris_all.txt
-
-Reality SID is fixed to 0123456789abcdef.
-
-Install:
-pip install requests
-
-Run:
-python3 orb_oneshot.py
-python3 orb_oneshot.py -o orb_output
-python3 orb_oneshot.py -o orb_output --ads 10 --delay 25
-python3 orb_oneshot.py --email user@example.com --password 'YourPassword'
-python3 orb_oneshot.py -a ./orb_output/account.json --ads 10 --delay 25
-python3 orb_oneshot.py --limit 5 --ads 0
+Changes vs original:
+  * login() now handles DEVICE_LIMIT_EXCEEDED automatically
+    (POST /auth/device-limit/logout for the old device, then retries login)
+  * main() logs out at the end (POST /auth/logout) so the single-device slot
+    stays free for the next run
+  * when --email is passed explicitly, login is attempted directly instead of
+    register (register is blocked by Turnstile for new accounts)
 """
 
 from __future__ import annotations
@@ -116,14 +98,98 @@ def register(email: str, password: str) -> dict:
     return payload
 
 
-def login(email: str, password: str) -> dict:
-    payload = request_json(
-        "POST",
+def _post_login_raw(email: str, password: str) -> requests.Response:
+    return requests.post(
         f"{API}/auth/login",
-        body={"email": email, "password": password},
+        json={"email": email, "password": password},
+        headers=headers(),
+        timeout=TIMEOUT,
     )
-    print("[+] login successful")
-    return payload
+
+
+def _force_logout_device(logout_token: str, device_id: str) -> bool:
+    """Kick one device using the short-lived device_logout_token."""
+    try:
+        r = requests.post(
+            f"{API}/auth/device-limit/logout",
+            json={
+                "device_logout_token": logout_token,
+                "device_id": device_id,
+            },
+            headers=headers(),
+            timeout=TIMEOUT,
+        )
+        if r.ok:
+            return True
+        print(f" [!] device-limit/logout HTTP {r.status_code}: {r.text[:200]}")
+        return False
+    except requests.RequestException as exc:
+        print(f" [!] device-limit/logout err: {exc}")
+        return False
+
+
+def api_logout(token: str) -> bool:
+    """Free the device slot by logging out the current session."""
+    try:
+        r = requests.post(
+            f"{API}/auth/logout",
+            headers=headers(token),
+            timeout=TIMEOUT,
+        )
+        return r.ok
+    except requests.RequestException:
+        return False
+
+
+def _safe_logout(token: str | None) -> None:
+    if not token:
+        return
+    if api_logout(token):
+        print("[+] logged out; device slot freed")
+    else:
+        print("[!] logout non-OK; slot may stay occupied")
+
+
+def login(email: str, password: str, max_kicks: int = 5) -> dict:
+    """Login with automatic DEVICE_LIMIT_EXCEEDED handling."""
+    for _ in range(max_kicks + 1):
+        r = _post_login_raw(email, password)
+
+        if r.status_code == 200:
+            payload = r.json()
+            print("[+] login successful")
+            return payload
+
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+
+        if r.status_code == 403 and data.get("error") == "DEVICE_LIMIT_EXCEEDED":
+            dtok = data.get("device_logout_token")
+            active = [
+                d for d in (data.get("active_devices") or [])
+                if not d.get("is_current")
+            ]
+            if not dtok or not active:
+                raise RuntimeError(f"cannot free device slot: {data}")
+            dev = active[0]
+            did = dev.get("device_id")
+            if not did:
+                raise RuntimeError(f"no device_id in active_devices: {dev}")
+            print(
+                f" [!] device limit hit; kicking {did} "
+                f"({dev.get('device_name')})"
+            )
+            if not _force_logout_device(dtok, did):
+                raise RuntimeError("device-limit/logout failed")
+            continue
+
+        raise RuntimeError(
+            f"POST /auth/login -> HTTP {r.status_code}: {r.text[:500]}"
+        )
+
+    raise RuntimeError("login still blocked after kicking devices")
 
 
 def create_account(email: str, password: str) -> dict:
@@ -264,7 +330,7 @@ def vless_connect(host: str, token: str, body: dict | None = None) -> dict | Non
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="OrbVPN: register -> farm ads -> VLESS URIs"
+        description="OrbVPN: login -> farm ads -> VLESS URIs -> logout"
     )
     parser.add_argument(
         "-o",
@@ -344,7 +410,13 @@ def main() -> int:
         email = args.email or f"orb.cli.{secrets.token_hex(4)}@gmail.com"
         password = args.password
         try:
-            auth_payload = create_account(email, password)
+            if args.email:
+                # Explicit email -> existing account -> go straight to login
+                # (login() auto-kicks an old device if needed).
+                auth_payload = login(email, password)
+            else:
+                # Auto-generated email -> brand new account -> register.
+                auth_payload = create_account(email, password)
             token = token_of(auth_payload)
         except Exception as exc:
             print(f"[ERROR] authentication failed: {exc}", file=sys.stderr)
@@ -396,6 +468,7 @@ def main() -> int:
 
     if args.skip_uris:
         print("[*] skip URI fetch")
+        _safe_logout(token)
         print(f"[+] done -> {out.resolve()}")
         return 0
 
@@ -410,6 +483,7 @@ def main() -> int:
         print(f"[+] {len(servers)} servers")
     except Exception as exc:
         print(f"[ERROR] failed to retrieve servers: {exc}", file=sys.stderr)
+        _safe_logout(token)
         return 1
 
     selected = servers[: args.limit] if args.limit else servers
@@ -567,6 +641,9 @@ def main() -> int:
         if content:
             content += "\n"
         (out / filename).write_text(content, encoding="utf-8")
+
+    # Free the device slot for the next run.
+    _safe_logout(token)
 
     print()
     print("=" * 54)
