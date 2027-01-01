@@ -3,13 +3,13 @@
 OrbVPN full pipeline:
 login (with automatic device-slot kick) -> farm ads -> fetch servers -> VLESS URIs -> logout
 
-Changes vs original:
-  * login() now handles DEVICE_LIMIT_EXCEEDED automatically
-    (POST /auth/device-limit/logout for the old device, then retries login)
-  * main() logs out at the end (POST /auth/logout) so the single-device slot
-    stays free for the next run
-  * when --email is passed explicitly, login is attempted directly instead of
-    register (register is blocked by Turnstile for new accounts)
+Working version:
+  * login() sends device_id in body, so the server binds the session to the device
+  * that same device_id is used as device_key for /ad/session
+  * device_key is sent in BOTH body (device_key/deviceKey/advertisingId/device_id)
+    AND headers (X-Device-Key / Device-Key / X-Device-Id)
+  * login() handles DEVICE_LIMIT_EXCEEDED automatically
+  * main() logs out at the end (POST /auth/logout) so the single-device slot stays free
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ TIMEOUT = 30
 PROVIDERS = ("tapsell", "admob", "unity_ads", "yandex", "applovin")
 
 
-def headers(token: str | None = None) -> dict:
+def headers(token: str | None = None, device_key: str | None = None) -> dict:
     result = {
         "User-Agent": UA,
         "Accept": "application/json",
@@ -47,6 +47,10 @@ def headers(token: str | None = None) -> dict:
     }
     if token:
         result["Authorization"] = f"Bearer {token}"
+    if device_key:
+        result["X-Device-Key"] = device_key
+        result["Device-Key"] = device_key
+        result["X-Device-Id"] = device_key
     return result
 
 
@@ -56,6 +60,7 @@ def request_json(
     *,
     token: str | None = None,
     body: dict | None = None,
+    device_key: str | None = None,
     timeout: int = TIMEOUT,
     verify: bool = True,
 ) -> dict:
@@ -63,7 +68,7 @@ def request_json(
         method,
         url,
         json=body,
-        headers=headers(token),
+        headers=headers(token, device_key),
         timeout=timeout,
         verify=verify,
     )
@@ -98,10 +103,17 @@ def register(email: str, password: str) -> dict:
     return payload
 
 
-def _post_login_raw(email: str, password: str) -> requests.Response:
+def _post_login_raw(
+    email: str,
+    password: str,
+    device_id: str | None = None,
+) -> requests.Response:
+    body: dict = {"email": email, "password": password}
+    if device_id:
+        body["device_id"] = device_id
     return requests.post(
         f"{API}/auth/login",
-        json={"email": email, "password": password},
+        json=body,
         headers=headers(),
         timeout=TIMEOUT,
     )
@@ -150,10 +162,17 @@ def _safe_logout(token: str | None) -> None:
         print("[!] logout non-OK; slot may stay occupied")
 
 
-def login(email: str, password: str, max_kicks: int = 5) -> dict:
-    """Login with automatic DEVICE_LIMIT_EXCEEDED handling."""
+def login(
+    email: str,
+    password: str,
+    device_id: str | None = None,
+    max_kicks: int = 5,
+) -> dict:
+    """Login with automatic DEVICE_LIMIT_EXCEEDED handling.
+    device_id is sent in the body so the server binds the session to the device.
+    """
     for _ in range(max_kicks + 1):
-        r = _post_login_raw(email, password)
+        r = _post_login_raw(email, password, device_id=device_id)
 
         if r.status_code == 200:
             payload = r.json()
@@ -184,6 +203,13 @@ def login(email: str, password: str, max_kicks: int = 5) -> dict:
             if not _force_logout_device(dtok, did):
                 raise RuntimeError("device-limit/logout failed")
             continue
+
+        if r.status_code == 403 and data.get("code") == "EMAIL_NOT_VERIFIED":
+            raise RuntimeError(
+                "EMAIL_NOT_VERIFIED: этот аккаунт не подтверждён. "
+                "Подтвердите email вручную в веб-интерфейсе OrbVPN, "
+                "затем повторите запуск."
+            )
 
         raise RuntimeError(
             f"POST /auth/login -> HTTP {r.status_code}: {r.text[:500]}"
@@ -233,7 +259,8 @@ def ensure_token(account: dict, path: Path) -> str:
         except requests.RequestException:
             print("[!] token check failed, re-login...")
 
-    payload = login(account["email"], account["password"])
+    device_id = account.get("device_id")
+    payload = login(account["email"], account["password"], device_id=device_id)
     access = token_of(payload)
     account["access_token"] = access
     data = payload.get("data") or {}
@@ -244,32 +271,52 @@ def ensure_token(account: dict, path: Path) -> str:
     return access
 
 
-def farm_ads(token: str, count: int, delay: float = 25.0) -> int:
+def farm_ads(
+    token: str,
+    count: int,
+    delay: float = 25.0,
+    device_key: str | None = None,
+) -> int:
     ok = 0
     last_ok: float | None = None
     for i in range(count):
         sess = None
+        fail_info = None
         for provider in PROVIDERS:
             try:
+                body: dict = {
+                    "provider": provider,
+                    "ad_type": "rewarded",
+                    "platform": "android",
+                }
+                if device_key:
+                    body["device_key"] = device_key
+                    body["deviceKey"] = device_key
+                    body["advertisingId"] = device_key
+                    body["device_id"] = device_key
                 r = requests.post(
                     f"{API}/ad/session",
-                    json={
-                        "provider": provider,
-                        "ad_type": "rewarded",
-                        "platform": "android",
-                    },
-                    headers=headers(token),
+                    json=body,
+                    headers=headers(token, device_key),
                     timeout=20,
                 )
                 if r.status_code in (200, 201):
-                    sess = r.json().get("data") or {}
-                    if sess.get("id"):
+                    try:
+                        data = r.json().get("data") or {}
+                    except ValueError:
+                        data = {}
+                    if data.get("id"):
+                        sess = data
                         break
-            except requests.RequestException:
+                    fail_info = (provider, r.status_code, r.text[:300])
+                else:
+                    fail_info = (provider, r.status_code, r.text[:300])
+            except requests.RequestException as e:
+                fail_info = (provider, "err", str(e)[:200])
                 continue
 
         if not sess or not sess.get("id"):
-            print(f" [{i + 1}/{count}] session fail")
+            print(f" [{i + 1}/{count}] session fail {fail_info}")
             if i + 1 < count and delay > 0:
                 time.sleep(delay)
             continue
@@ -278,7 +325,7 @@ def farm_ads(token: str, count: int, delay: float = 25.0) -> int:
             r2 = requests.post(
                 f"{API}/ad/verify",
                 json={"session_id": sess["id"], "token": sess.get("token")},
-                headers=headers(token),
+                headers=headers(token, device_key),
                 timeout=20,
             )
         except requests.RequestException as e:
@@ -373,6 +420,11 @@ def main() -> int:
         action="store_true",
         help="only farm ads, do not fetch URIs",
     )
+    parser.add_argument(
+        "--device-key",
+        default="",
+        help="override device_key (default: use account.device_id)",
+    )
     args = parser.parse_args()
 
     if args.limit < 0:
@@ -409,19 +461,24 @@ def main() -> int:
     else:
         email = args.email or f"orb.cli.{secrets.token_hex(4)}@gmail.com"
         password = args.password
+
+        # device_id must exist BEFORE login so it can be sent in body
+        device_id = str(uuid.uuid4())
+
         try:
             if args.email:
                 # Explicit email -> existing account -> go straight to login
-                # (login() auto-kicks an old device if needed).
-                auth_payload = login(email, password)
+                # with device_id in body (login() auto-kicks an old device if needed).
+                auth_payload = login(email, password, device_id=device_id)
             else:
                 # Auto-generated email -> brand new account -> register.
+                # Note: registration may be blocked by Turnstile on the server.
                 auth_payload = create_account(email, password)
             token = token_of(auth_payload)
         except Exception as exc:
             print(f"[ERROR] authentication failed: {exc}", file=sys.stderr)
             return 1
-        device_id = str(uuid.uuid4())
+
         account = {
             "email": email,
             "password": password,
@@ -435,10 +492,21 @@ def main() -> int:
     device_id = account.get("device_id") or str(uuid.uuid4())
     account["device_id"] = device_id
 
+    # device_key = device_id by default (this is what made /ad/session accept us)
+    if args.device_key:
+        device_key = args.device_key
+    else:
+        device_key = device_id
+    account["device_key"] = device_key
+    save_json(account_path, account)
+
     # --- farm ads ---
     if args.ads > 0:
-        print(f"[*] farming {args.ads} ads (delay={args.delay}s)...")
-        n = farm_ads(token, args.ads, delay=args.delay)
+        print(
+            f"[*] farming {args.ads} ads "
+            f"(delay={args.delay}s, device_key={device_key[:24]}...)"
+        )
+        n = farm_ads(token, args.ads, delay=args.delay, device_key=device_key)
         print(f"[+] verified {n}/{args.ads}")
         try:
             balance = get_balance(token)
